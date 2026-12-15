@@ -96,12 +96,40 @@ def _(database, duckdb, mo):
             payment_method VARCHAR NOT NULL CHECK (payment_method IN ('cash', 'card', 'app', 'points')),
             payment_amt    DECIMAL(8,2) NOT NULL CHECK (payment_amt > 0)
         );
+
+        -- The ingredients whose market price the product tracks.
+        CREATE TABLE ingredient (
+            ingredient_id   INTEGER PRIMARY KEY,
+            ingredient_name VARCHAR NOT NULL UNIQUE,
+            unit            VARCHAR NOT NULL,      -- what one price_usd buys: lb or gallon
+            fred_series     VARCHAR NOT NULL       -- where the price comes from
+        );
+
+        -- Real data: one market price per ingredient per month, from FRED (db/get_prices.py).
+        CREATE TABLE ingredient_price (
+            ingredient_id INTEGER NOT NULL REFERENCES ingredient (ingredient_id),
+            price_month   DATE NOT NULL,
+            price_usd     DECIMAL(8,4) NOT NULL CHECK (price_usd > 0),
+            PRIMARY KEY (ingredient_id, price_month)
+        );
+
+        -- The recipe: how much of an ingredient goes into one drink or one option.
+        -- Each row belongs to a drink (prod_id) or to an option (option_id), never both.
+        CREATE TABLE product_ingredient (
+            recipe_id     INTEGER PRIMARY KEY,
+            prod_id       INTEGER REFERENCES menu (prod_id),
+            option_id     INTEGER REFERENCES options (option_id),
+            ingredient_id INTEGER NOT NULL REFERENCES ingredient (ingredient_id),
+            amount        DECIMAL(6,3) NOT NULL CHECK (amount > 0),
+            CHECK ((prod_id IS NULL) <> (option_id IS NULL))
+        );
         """)
 
         # Load each CSV straight into its table. read_csv_auto looks at the file
         # and guesses each column's type (number, date, text); the order below
         # follows the foreign keys, so every row a table points to already exists.
-        for _name in ["member", "menu", "options", "orders", "order_line", "line_option", "payment"]:
+        for _name in ["member", "menu", "options", "orders", "order_line", "line_option", "payment",
+                      "ingredient", "ingredient_price", "product_ingredient"]:
             _path = str(_data_dir / f"{_name}.csv").replace("\\", "/")
             _con.sql(f"INSERT INTO {_name} SELECT * FROM read_csv_auto('{_path}')")
 
