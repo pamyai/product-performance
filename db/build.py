@@ -123,13 +123,21 @@ def _(database, duckdb, mo):
             amount        DECIMAL(6,3) NOT NULL CHECK (amount > 0),
             CHECK ((prod_id IS NULL) <> (option_id IS NULL))
         );
+
+        -- An option that takes the place of an ingredient in the drink, such as oat milk
+        -- for whole milk. When the option is chosen, the drink's row for that ingredient is left out.
+        CREATE TABLE option_swap (
+            option_id     INTEGER NOT NULL REFERENCES options (option_id),
+            ingredient_id INTEGER NOT NULL REFERENCES ingredient (ingredient_id),
+            PRIMARY KEY (option_id, ingredient_id)
+        );
         """)
 
         # Load each CSV straight into its table. read_csv_auto looks at the file
         # and guesses each column's type (number, date, text); the order below
         # follows the foreign keys, so every row a table points to already exists.
         for _name in ["member", "menu", "options", "orders", "order_line", "line_option", "payment",
-                      "ingredient", "ingredient_price", "product_ingredient"]:
+                      "ingredient", "ingredient_price", "product_ingredient", "option_swap"]:
             _path = str(_data_dir / f"{_name}.csv").replace("\\", "/")
             _con.sql(f"INSERT INTO {_name} SELECT * FROM read_csv_auto('{_path}')")
 

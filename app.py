@@ -178,6 +178,7 @@ def _(ask, option_pick, product_pick):
     # The join: product_ingredient (the recipe) -> ingredient (its name and unit)
     #   -> ingredient_price twice: once for the base month, once for the latest month FRED has.
     # The recipe rows come from the chosen drink (menu) and from the chosen options.
+    # option_swap says which drink ingredient an option replaces, such as oat milk for whole milk.
     ingredient_costs = ask(
         """
         WITH recipe AS (
@@ -185,6 +186,12 @@ def _(ask, option_pick, product_pick):
             FROM product_ingredient pi
             JOIN menu m ON m.prod_id = pi.prod_id
             WHERE pi.prod_id = ?
+              -- leave out an ingredient that a chosen option replaces (oat milk for whole milk)
+              AND pi.ingredient_id NOT IN (
+                  SELECT sw.ingredient_id
+                  FROM option_swap sw
+                  WHERE list_contains(?, sw.option_id)
+              )
             UNION ALL
             SELECT op.option_name AS part, pi.ingredient_id, pi.amount
             FROM product_ingredient pi
@@ -214,7 +221,7 @@ def _(ask, option_pick, product_pick):
                                 AND p1.price_month = l.latest_month
         ORDER BY r.part, i.ingredient_name
         """,
-        [product_pick.value, list(option_pick.value), BASE_MONTH],
+        [product_pick.value, list(option_pick.value), list(option_pick.value), BASE_MONTH],
     )
 
     # The menu price and the cost the database has for the drink and the chosen options.
