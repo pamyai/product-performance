@@ -9,8 +9,10 @@ def _():
     import marimo as mo
     import duckdb
     import altair as alt
+    import json
+    import os
 
-    return alt, duckdb, mo
+    return alt, duckdb, json, mo, os
 
 
 @app.cell
@@ -30,28 +32,160 @@ def _(mo):
     mo.md(r"""
     # Babson Bean Café: Product Performance
 
-    For the café's product R&D team. Pick a drink and the options you have in mind,
-    and see how that drink, each option and the exact combination have sold over the
-    last 12 months, before you put a new item on the menu.
+    For the café's product R&D team. Describe a drink idea in your own words, or pick a
+    drink and options yourself, and see how that drink, each option and the exact
+    combination have sold over the last 12 months, and what it costs at today's
+    ingredient prices, before you put a new item on the menu.
     """)
     return
 
 
 @app.cell
-def _(ask, mo):
-    _menu = ask("SELECT prod_id, prod_name FROM menu ORDER BY prod_name")
-    _options = ask("SELECT option_id, option_name FROM options ORDER BY option_name")
+def _(ask):
+    # The names on the menu and the options, each with its ID, straight from the database.
+    menu_choices = {}
+    for _row in ask("SELECT prod_id, prod_name FROM menu ORDER BY prod_name").iter_rows(named=True):
+        menu_choices[_row["prod_name"]] = _row["prod_id"]
 
-    _menu_choices = {}
-    for _row in _menu.iter_rows(named=True):
-        _menu_choices[_row["prod_name"]] = _row["prod_id"]
+    option_choices = {}
+    for _row in ask("SELECT option_id, option_name FROM options ORDER BY option_name").iter_rows(named=True):
+        option_choices[_row["option_name"]] = _row["option_id"]
+    return menu_choices, option_choices
 
-    _option_choices = {}
-    for _row in _options.iter_rows(named=True):
-        _option_choices[_row["option_name"]] = _row["option_id"]
 
-    product_pick = mo.ui.dropdown(options=_menu_choices, value="Latte", label="Drink")
-    option_pick = mo.ui.multiselect(options=_option_choices, label="Options")
+@app.cell
+def _(json, menu_choices, mo, option_choices, os):
+    # The AI step, built like section 3 of notebook 09: the model reads the idea and
+    # replies with JSON, our code checks every name against the database, and only then
+    # do the names become IDs for the queries.
+    from dotenv import load_dotenv
+
+    _env_file = mo.notebook_dir() / ".env"
+    if _env_file.exists():              # on my computer; on Render the key is in the settings
+        load_dotenv(_env_file, override=True)
+
+    MODEL = "deepseek/deepseek-v4.1-flash-1017"
+    INSTRUCTIONS = (
+        "A café's product developer describes a drink idea. Reply with JSON only, with three keys: "
+        '"drink", exactly one of these menu items: ' + ", ".join(menu_choices) + "; "
+        '"options", a list of the extras they asked for, each exactly one of these: '
+        + ", ".join(option_choices) + "; "
+        '"not_on_menu", a list of the ingredients or extras they asked for that match none of '
+        "the menu items or extras above, in their own words. Use an empty list when there are none."
+    )
+
+    def read_json(text):
+        """Turn the model's reply into a dictionary. Models sometimes wrap JSON in a code block."""
+        text = text.strip().removeprefix("```json").removeprefix("```").removesuffix("```")
+        return json.loads(text)
+
+    def ask_model_for_drink(idea):
+        """Send the idea to the model and return what it read, as a dictionary."""
+        import anthropic
+
+        _client = anthropic.Anthropic(
+            api_key=os.environ["OPENROUTER_API_KEY"],
+            base_url="https://openrouter.ai/api",
+        )
+        _reply = _client.messages.create(
+            model=MODEL,
+            max_tokens=300,
+            thinking={"type": "disabled"},
+            system=INSTRUCTIONS,
+            messages=[{"role": "user", "content": idea}],
+        )
+        _text = ""
+        for _block in _reply.content:
+            if _block.type == "text":
+                _text = _text + _block.text
+        try:
+            _values = read_json(_text)
+        except json.JSONDecodeError:
+            return {"not JSON": _text}
+        if not isinstance(_values, dict):
+            return {"not a JSON object": _text}
+        return _values
+
+    def check_drink(values):
+        """Return a list of problems with what the model wrote. An empty list means we can use it."""
+        problems = []
+        if values.get("drink") not in menu_choices:
+            problems.append(f"not a drink on the menu: {values.get('drink')!r}")
+        _options = values.get("options")
+        if not isinstance(_options, list):
+            problems.append(f"the options are not a list: {_options!r}")
+        else:
+            for _option in _options:
+                if _option not in option_choices:
+                    problems.append(f"not an option in the database: {_option!r}")
+        if not isinstance(values.get("not_on_menu", []), list):
+            problems.append(f"not_on_menu is not a list: {values.get('not_on_menu')!r}")
+        return problems
+
+    return ask_model_for_drink, check_drink
+
+
+@app.cell
+def _(mo):
+    idea_box = mo.ui.text(
+        placeholder="e.g. iced latte with oat milk, vanilla and an extra shot",
+        label="Your drink idea",
+        full_width=True,
+    )
+    read_button = mo.ui.run_button(label="Read my idea")
+    mo.hstack([idea_box, read_button], widths=[5, 1], align="end")
+    return idea_box, read_button
+
+
+@app.cell
+def _(ask_model_for_drink, check_drink, idea_box, mo, os, read_button):
+    # Runs only when the button is clicked. ai_pick stays None when there is nothing to use.
+    ai_pick = None
+    if not read_button.value or idea_box.value.strip() == "":
+        _message = mo.md("_Type an idea and click **Read my idea**, or pick a drink and options below._")
+    elif not os.environ.get("OPENROUTER_API_KEY"):
+        _message = mo.callout(mo.md("The AI step needs `OPENROUTER_API_KEY`. Pick a drink below instead."), kind="warn")
+    else:
+        try:
+            _values = ask_model_for_drink(idea_box.value)
+            _problems = check_drink(_values)
+        except Exception as _error:
+            _values = {}
+            _problems = [f"the model could not be reached ({type(_error).__name__})"]
+        if _problems:
+            _message = mo.callout(
+                mo.md("The AI step could not read that: " + "; ".join(_problems) + ". Pick a drink below instead."),
+                kind="warn",
+            )
+        else:
+            ai_pick = _values
+            _lines = f"Read as **{_values['drink']}**"
+            if _values["options"]:
+                _lines = _lines + " with **" + ", ".join(_values["options"]) + "**"
+            _lines = _lines + ". You can change it below."
+            _missing = _values.get("not_on_menu", [])
+            if _missing:
+                _lines = _lines + (
+                    "\n\nNot on our menu, so there is no sales history for: **"
+                    + ", ".join(str(_m) for _m in _missing) + "**."
+                )
+            _message = mo.callout(mo.md(_lines), kind="success")
+    _message
+    return (ai_pick,)
+
+
+@app.cell
+def _(ai_pick, menu_choices, mo, option_choices):
+    # The pickers start from what the AI step read, and the person can still change them.
+    if ai_pick is None:
+        _start_drink = "Latte"
+        _start_options = []
+    else:
+        _start_drink = ai_pick["drink"]
+        _start_options = ai_pick["options"]
+
+    product_pick = mo.ui.dropdown(options=menu_choices, value=_start_drink, label="Drink")
+    option_pick = mo.ui.multiselect(options=option_choices, value=_start_options, label="Options")
     mo.hstack([product_pick, option_pick], justify="start", gap=2)
     return option_pick, product_pick
 
@@ -322,7 +456,8 @@ def _(mo):
     _Sales come from the Babson Bean Café database (12 months of orders, generated for
     the course database project). Ingredient prices are monthly market prices from FRED,
     Federal Reserve Bank of St. Louis: coffee (PCOFFOTMUSDM), whole milk (APU0000709112)
-    and sugar (APU0000715211). Recipe amounts are the café's own estimates._
+    and sugar (APU0000715211). Recipe amounts are the café's own estimates.
+    The AI step uses DeepSeek through OpenRouter._
     """)
     return
 
