@@ -20,6 +20,8 @@ prod_cost from menu table and option_cost from option table will take inputs fro
 https://fred.stlouisfed.org/series/PCOFFOTMUSDM
 https://www.bls.gov/regions/mid-atlantic/data/averageretailfoodandenergyprices_usandnortheast_table.htm
 
+**update: 
+Real data: monthly market prices from FRED, Federal Reserve Bank of St. Louis: PCOFFOTMUSDM (coffee), APU0000709112 (whole milk), APU0000715211 (sugar). Downloaded on 12/15/2026 with db/get_prices.py.
 
 Which tables the answer comes from, at least two, and how they connect.
 

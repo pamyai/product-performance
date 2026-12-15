@@ -152,7 +152,7 @@ def _(alt, ask, product_pick):
     _monthly = ask(
         """
         SELECT date_trunc('month', o.order_datetime) AS month,
-               SUM(ol.line_qty) AS cups_sold
+               CAST(SUM(ol.line_qty) AS INTEGER) AS cups_sold
         FROM order_line ol
         JOIN orders o ON o.order_id = ol.order_id
         WHERE ol.prod_id = ?
@@ -169,11 +169,153 @@ def _(alt, ask, product_pick):
     return
 
 
+@app.cell
+def _(ask, option_pick, product_pick):
+    # The month the sales data starts. The cost in the menu is taken as right for this month,
+    # and the market prices tell us how much the tracked ingredients have moved since.
+    BASE_MONTH = "2025-11-01"
+
+    # The join: product_ingredient (the recipe) -> ingredient (its name and unit)
+    #   -> ingredient_price twice: once for the base month, once for the latest month FRED has.
+    # The recipe rows come from the chosen drink (menu) and from the chosen options.
+    ingredient_costs = ask(
+        """
+        WITH recipe AS (
+            SELECT m.prod_name AS part, pi.ingredient_id, pi.amount
+            FROM product_ingredient pi
+            JOIN menu m ON m.prod_id = pi.prod_id
+            WHERE pi.prod_id = ?
+            UNION ALL
+            SELECT op.option_name AS part, pi.ingredient_id, pi.amount
+            FROM product_ingredient pi
+            JOIN options op ON op.option_id = pi.option_id
+            WHERE list_contains(?, pi.option_id)
+        ),
+        latest AS (
+            SELECT ingredient_id, MAX(price_month) AS latest_month
+            FROM ingredient_price
+            GROUP BY ingredient_id
+        )
+        SELECT r.part,
+               i.ingredient_name AS ingredient,
+               r.amount,
+               i.unit,
+               p0.price_usd AS price_base,
+               p1.price_usd AS price_latest,
+               l.latest_month,
+               ROUND(r.amount * p0.price_usd, 4) AS cost_base,
+               ROUND(r.amount * p1.price_usd, 4) AS cost_latest
+        FROM recipe r
+        JOIN ingredient i ON i.ingredient_id = r.ingredient_id
+        JOIN latest l ON l.ingredient_id = r.ingredient_id
+        JOIN ingredient_price p0 ON p0.ingredient_id = r.ingredient_id
+                                AND p0.price_month = CAST(? AS DATE)
+        JOIN ingredient_price p1 ON p1.ingredient_id = r.ingredient_id
+                                AND p1.price_month = l.latest_month
+        ORDER BY r.part, i.ingredient_name
+        """,
+        [product_pick.value, list(option_pick.value), BASE_MONTH],
+    )
+
+    # The menu price and the cost the database has for the drink and the chosen options.
+    menu_price_cost = ask(
+        """
+        SELECT m.prod_price + COALESCE(SUM(op.option_price), 0) AS menu_price,
+               m.prod_cost + COALESCE(SUM(op.option_cost), 0) AS recorded_cost
+        FROM menu m
+        LEFT JOIN options op ON list_contains(?, op.option_id)
+        WHERE m.prod_id = ?
+        GROUP BY m.prod_price, m.prod_cost
+        """,
+        [list(option_pick.value), product_pick.value],
+    )
+    return BASE_MONTH, ingredient_costs, menu_price_cost
+
+
+@app.cell
+def _(BASE_MONTH, ingredient_costs, menu_price_cost, mo):
+    _price = float(menu_price_cost["menu_price"][0])
+    _recorded_cost = float(menu_price_cost["recorded_cost"][0])
+
+    # Add up how much the tracked ingredients cost then and now, one recipe row at a time.
+    _cost_base = 0.0
+    _cost_latest = 0.0
+    for _row in ingredient_costs.iter_rows(named=True):
+        _cost_base = _cost_base + float(_row["cost_base"])
+        _cost_latest = _cost_latest + float(_row["cost_latest"])
+
+    # Today's cost = the recorded cost, moved by the change in the tracked ingredients.
+    _cost_today = _recorded_cost + (_cost_latest - _cost_base)
+    _margin_then = _price - _recorded_cost
+    _margin_today = _price - _cost_today
+
+    if len(ingredient_costs) == 0:
+        _ingredients_view = mo.md(
+            "_None of the tracked ingredients (coffee, milk, sugar) are in this item, "
+            "so its cost has not moved with market prices._"
+        )
+    else:
+        _ingredients_view = ingredient_costs
+
+    mo.vstack(
+        [
+            mo.md(f"### Cost at today's market prices (vs {BASE_MONTH[:7]})"),
+            mo.hstack(
+                [
+                    mo.stat(value=f"${_price:,.2f}", label="Menu price"),
+                    mo.stat(value=f"${_recorded_cost:,.2f}", label=f"Cost in {BASE_MONTH[:7]}"),
+                    mo.stat(value=f"${_cost_today:,.2f}", label="Cost today"),
+                    mo.stat(
+                        value=f"${_margin_today:,.2f}",
+                        label="Margin per cup today",
+                        caption=f"{_margin_today - _margin_then:+.2f} vs {BASE_MONTH[:7]}",
+                    ),
+                ],
+                justify="start",
+                gap=2,
+            ),
+            _ingredients_view,
+        ]
+    )
+    return
+
+
+@app.cell
+def _(BASE_MONTH, alt, ask, ingredient_costs):
+    _names = list(set(ingredient_costs["ingredient"].to_list()))
+
+    # Each ingredient's price as a percent of its price in the base month, so the three
+    # can share one chart even though they are in different units.
+    _trend = ask(
+        """
+        SELECT i.ingredient_name AS ingredient,
+               p.price_month,
+               CAST(ROUND(100 * p.price_usd / b.price_usd, 1) AS DOUBLE) AS price_index
+        FROM ingredient_price p
+        JOIN ingredient i ON i.ingredient_id = p.ingredient_id
+        JOIN ingredient_price b ON b.ingredient_id = p.ingredient_id
+                               AND b.price_month = CAST(? AS DATE)
+        WHERE list_contains(?, i.ingredient_name)
+        ORDER BY ingredient, p.price_month
+        """,
+        [BASE_MONTH, _names],
+    )
+    alt.Chart(_trend).mark_line(point=True).encode(
+        x=alt.X("price_month:T", title="Month"),
+        y=alt.Y("price_index:Q", title=f"Price ({BASE_MONTH[:7]} = 100)", scale=alt.Scale(zero=False)),
+        color=alt.Color("ingredient:N", title="Ingredient"),
+        tooltip=["ingredient", "price_month", "price_index"],
+    ).properties(title="Market price of the ingredients in this item", width=600, height=250)
+    return
+
+
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
     _Sales come from the Babson Bean Café database (12 months of orders, generated for
-    the course database project). Ingredient market prices and the AI step are coming next._
+    the course database project). Ingredient prices are monthly market prices from FRED,
+    Federal Reserve Bank of St. Louis: coffee (PCOFFOTMUSDM), whole milk (APU0000709112)
+    and sugar (APU0000715211). Recipe amounts are the café's own estimates._
     """)
     return
 
