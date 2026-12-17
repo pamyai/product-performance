@@ -42,9 +42,12 @@ def _(mo):
 
 @app.cell
 def _(ask):
-    # The names on the menu and the options, each with its ID, straight from the database.
+    # The drinks on the menu and the options, each with its ID, straight from the database.
+    # Only coffee and tea: the product is for drink ideas, and the options only go on drinks.
     menu_choices = {}
-    for _row in ask("SELECT prod_id, prod_name FROM menu ORDER BY prod_name").iter_rows(named=True):
+    for _row in ask(
+        "SELECT prod_id, prod_name FROM menu WHERE prod_cat IN ('coffee', 'tea') ORDER BY prod_name"
+    ).iter_rows(named=True):
         menu_choices[_row["prod_name"]] = _row["prod_id"]
 
     option_choices = {}
@@ -67,12 +70,19 @@ def _(json, menu_choices, mo, option_choices, os):
     MODEL = "deepseek/deepseek-v4.1-flash-1017"
     INSTRUCTIONS = (
         "A café's product developer describes a drink idea. Reply with JSON only, with three keys: "
-        '"drink", exactly one of these menu items: ' + ", ".join(menu_choices) + "; "
+        '"drink", exactly one of these drinks: ' + ", ".join(menu_choices)
+        + ", or null when none of them fits the idea; "
         '"options", a list of the extras they asked for, each exactly one of these: '
         + ", ".join(option_choices) + "; "
-        '"not_on_menu", a list of the ingredients or extras they asked for that match none of '
-        "the menu items or extras above, in their own words. Use an empty list when there are none."
+        '"not_on_menu", a list with one object for each ingredient or extra they asked for that '
+        'matches none of the drinks or extras above, with two keys: "asked", in their own words, and '
+        '"closest", the most similar extra from the list above, or null when none is similar. '
+        "Use an empty list when there are none."
     )
+
+    def get_key():
+        """The OpenRouter key, without spaces or quotes pasted around it by mistake."""
+        return os.environ.get("OPENROUTER_API_KEY", "").strip().strip('"').strip("'")
 
     def read_json(text):
         """Turn the model's reply into a dictionary. Models sometimes wrap JSON in a code block."""
@@ -83,13 +93,10 @@ def _(json, menu_choices, mo, option_choices, os):
         """Send the idea to the model and return what it read, as a dictionary."""
         import anthropic
 
-        _client = anthropic.Anthropic(
-            api_key=os.environ["OPENROUTER_API_KEY"],
-            base_url="https://openrouter.ai/api",
-        )
+        _client = anthropic.Anthropic(api_key=get_key(), base_url="https://openrouter.ai/api")
         _reply = _client.messages.create(
             model=MODEL,
-            max_tokens=300,
+            max_tokens=400,
             thinking={"type": "disabled"},
             system=INSTRUCTIONS,
             messages=[{"role": "user", "content": idea}],
@@ -109,20 +116,28 @@ def _(json, menu_choices, mo, option_choices, os):
     def check_drink(values):
         """Return a list of problems with what the model wrote. An empty list means we can use it."""
         problems = []
-        if values.get("drink") not in menu_choices:
-            problems.append(f"not a drink on the menu: {values.get('drink')!r}")
-        _options = values.get("options")
+        _drink = values.get("drink")
+        if _drink is not None and _drink not in menu_choices:
+            problems.append(f"not a drink on the menu: {_drink!r}")
+        _options = values.get("options", [])
         if not isinstance(_options, list):
             problems.append(f"the options are not a list: {_options!r}")
         else:
             for _option in _options:
                 if _option not in option_choices:
                     problems.append(f"not an option in the database: {_option!r}")
-        if not isinstance(values.get("not_on_menu", []), list):
-            problems.append(f"not_on_menu is not a list: {values.get('not_on_menu')!r}")
+        _missing = values.get("not_on_menu", [])
+        if not isinstance(_missing, list):
+            problems.append(f"not_on_menu is not a list: {_missing!r}")
+        else:
+            for _item in _missing:
+                if not isinstance(_item, dict) or not isinstance(_item.get("asked"), str):
+                    problems.append(f"not_on_menu has an item without 'asked': {_item!r}")
+                elif _item.get("closest") is not None and _item.get("closest") not in option_choices:
+                    problems.append(f"the closest option is not in the database: {_item.get('closest')!r}")
         return problems
 
-    return ask_model_for_drink, check_drink
+    return ask_model_for_drink, check_drink, get_key
 
 
 @app.cell
@@ -138,38 +153,59 @@ def _(mo):
 
 
 @app.cell
-def _(ask_model_for_drink, check_drink, idea_box, mo, os, read_button):
+def _(ask_model_for_drink, check_drink, get_key, idea_box, mo, read_button):
     # Runs only when the button is clicked. ai_pick stays None when there is nothing to use.
     ai_pick = None
-    if not read_button.value or idea_box.value.strip() == "":
-        _message = mo.md("_Type an idea and click **Read my idea**, or pick a drink and options below._")
-    elif not os.environ.get("OPENROUTER_API_KEY"):
-        _message = mo.callout(mo.md("The AI step needs `OPENROUTER_API_KEY`. Pick a drink below instead."), kind="warn")
-    else:
-        try:
-            _values = ask_model_for_drink(idea_box.value)
-            _problems = check_drink(_values)
-        except Exception as _error:
-            _values = {}
-            _problems = [f"the model could not be reached ({type(_error).__name__})"]
-        if _problems:
+    _message = mo.md("_Type an idea and click **Read my idea**, or pick a drink and options below._")
+    if read_button.value and idea_box.value.strip() != "":
+        if get_key() == "":
             _message = mo.callout(
-                mo.md("The AI step could not read that: " + "; ".join(_problems) + ". Pick a drink below instead."),
-                kind="warn",
+                mo.md("The AI step needs `OPENROUTER_API_KEY`. Pick a drink below instead."), kind="warn"
             )
         else:
-            ai_pick = _values
-            _lines = f"Read as **{_values['drink']}**"
-            if _values["options"]:
-                _lines = _lines + " with **" + ", ".join(_values["options"]) + "**"
-            _lines = _lines + ". You can change it below."
-            _missing = _values.get("not_on_menu", [])
-            if _missing:
-                _lines = _lines + (
-                    "\n\nNot on our menu, so there is no sales history for: **"
-                    + ", ".join(str(_m) for _m in _missing) + "**."
+            _problems = []
+            _values = {}
+            try:
+                _values = ask_model_for_drink(idea_box.value)
+                _problems = check_drink(_values)
+            except Exception as _error:
+                if type(_error).__name__ == "AuthenticationError":
+                    _problems = ["OpenRouter did not accept the API key (check OPENROUTER_API_KEY)"]
+                else:
+                    _problems = [f"the model could not be reached ({type(_error).__name__})"]
+
+            # Anything the café does not sell, with the closest option we do sell.
+            _missing_lines = []
+            for _item in _values.get("not_on_menu", []) if not _problems else []:
+                if _item.get("closest"):
+                    _missing_lines.append(f"**{_item['asked']}** (closest we sell: {_item['closest']})")
+                else:
+                    _missing_lines.append(f"**{_item['asked']}** (nothing similar on our menu)")
+            _missing_text = ""
+            if _missing_lines:
+                _missing_text = (
+                    "\n\nNot on our menu, so there is no sales history for: "
+                    + "; ".join(_missing_lines)
+                    + ". Add the closest option below to see its sales as a stand-in."
                 )
-            _message = mo.callout(mo.md(_lines), kind="success")
+
+            if _problems:
+                _message = mo.callout(
+                    mo.md("The AI step could not read that: " + "; ".join(_problems) + ". Pick a drink below instead."),
+                    kind="warn",
+                )
+            elif _values.get("drink") is None:
+                _message = mo.callout(
+                    mo.md("Nothing on our drinks menu fits that idea, so there is no sales history to show."
+                          + _missing_text + " Pick a drink below to compare."),
+                    kind="warn",
+                )
+            else:
+                ai_pick = _values
+                _lines = f"Read as **{_values['drink']}**"
+                if _values.get("options"):
+                    _lines = _lines + " with **" + ", ".join(_values["options"]) + "**"
+                _message = mo.callout(mo.md(_lines + ". You can change it below." + _missing_text), kind="success")
     _message
     return (ai_pick,)
 
@@ -182,7 +218,7 @@ def _(ai_pick, menu_choices, mo, option_choices):
         _start_options = []
     else:
         _start_drink = ai_pick["drink"]
-        _start_options = ai_pick["options"]
+        _start_options = ai_pick.get("options", [])
 
     product_pick = mo.ui.dropdown(options=menu_choices, value=_start_drink, label="Drink")
     option_pick = mo.ui.multiselect(options=option_choices, value=_start_options, label="Options")
@@ -268,7 +304,11 @@ def _(exact_combo, mo, option_summary, product_summary):
             mo.stat(value=f"{_row['customers']:,}", label="Customers"),
             mo.stat(value=f"${_row['revenue']:,.2f}", label="Revenue"),
             mo.stat(value=f"${_row['margin']:,.2f}", label="Margin"),
-            mo.stat(value=f"{exact_combo['exact_combo_cups'][0]:,}", label="Exact combo ordered"),
+            mo.stat(
+                value=f"{exact_combo['exact_combo_cups'][0]:,}",
+                label="Cups of this exact combination",
+                caption="this drink with exactly these options, nothing more",
+            ),
         ],
         justify="start",
         gap=2,
