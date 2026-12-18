@@ -37,6 +37,51 @@ helpful for R&D team who sometimes don't input exact data base name. eg. R&D typ
 
 ## How to use it
 
-1. Open this folder in a terminal.
-2. `uv sync`
-3. `uv run marimo run <your-notebook>.py`, with the path to your notebook in place of `<your-notebook>.py`, angle brackets included.
+**Link:** https://product-performance.onrender.com/ (on Render's free plan it sleeps when nobody has used it for a while, so the first visit can take a minute to wake it).
+
+**Walkthrough video:** _add the WebEx link here_
+
+For the café's product R&D team: type a drink idea in your own words, such as *iced latte with oat milk, vanilla and an extra shot*, and click **Read my idea**, or pick a drink and options yourself. You see how that drink, each option and the exact combination have sold over the last 12 months, what a cup costs and earns at today's ingredient market prices, and anything in your idea the café does not sell yet with its closest option. Click **Write a summary** at the bottom for a few sentences comparing the idea with the plain drink.
+
+To run it on your own computer, from the root folder: `uv sync`, `uv run python db/build.py`, then `uv run marimo run app.py`. The AI step needs `OPENROUTER_API_KEY` in `.env`.
+
+## The person who tried it
+
+_TODO: who they are, what they did with it, and what they asked. Fill in after they try it._
+
+Classmates also tried it in the demo on Tuesday. Their suggestions, and what I changed, are in [feedback.md](feedback.md): the drink list now has drinks only, the "exact combination" number has a clearer label, and an ingredient the café does not sell now gets its closest option as a stand-in.
+
+## How I know these numbers are right
+
+[checks.py](checks.py) runs `app.py` and computes two of its numbers again in plain Python, with loops over the CSV files in `db/data/`:
+
+| Number (plain Latte) | Python loop | The product's SQL | Same |
+|---|---|---|---|
+| Cups sold in 12 months | 240 | 240 | yes |
+| Margin per cup at today's ingredient prices | $3.6646 | $3.6646 | yes |
+
+By hand, the margin is: coffee 0.04 lb × ($3.3514 − $4.0968) = −$0.0298, whole milk 0.08 gal × ($4.187 − $3.997) = +$0.0152, so the cost moves from $1.10 to $1.0854, and $4.75 − $1.0854 = $3.6646.
+
+## My SQL join and my AI step
+
+**The joins.** The [sales query](https://github.com/pamyai/product-performance/blob/main/app.py#L238) joins `order_line` to `menu` and to `orders`, so one query gives cups sold, customers (a guest order counts as one customer), revenue and margin for the chosen drink. The [cost query](https://github.com/pamyai/product-performance/blob/main/app.py#L364) is the one the product is built around: it takes the recipe rows from `product_ingredient` for the drink (through `menu`) and for each chosen option (through `options`), leaves out an ingredient an option replaces (`option_swap`: oat milk replaces whole milk), and joins `ingredient` and the real FRED prices in `ingredient_price` twice, once for Nov 2025 and once for the latest month. [`price_and_cost_today`](https://github.com/pamyai/product-performance/blob/main/app.py#L425) turns those rows into today's cost: the recorded cost, moved by how much the tracked ingredients changed. Every value from the user or the model goes in with `?`.
+
+**The AI step** has two parts.
+
+1. [Reading the idea](https://github.com/pamyai/product-performance/blob/main/app.py#L92). R&D people write ideas in their own words ("oatmilk", "a shot"), not the database's names ("Oat Milk", "Extra Shot"). The [instructions](https://github.com/pamyai/product-performance/blob/main/app.py#L71) give the model every drink and option from the database and ask for JSON: the drink (or null if nothing fits), the options, and anything not on the menu with its closest option. [`check_drink`](https://github.com/pamyai/product-performance/blob/main/app.py#L116) checks every name against the database before it is used; only then do the pickers start from what the model read, and the person can still change them.
+2. [The summary](https://github.com/pamyai/product-performance/blob/main/app.py#L629). Our code computes every number ([the facts](https://github.com/pamyai/product-performance/blob/main/app.py#L616)): the plain drink's sales and margin, its first and last six months, how often each option is already added, the exact combination, and the margin with the options. The model only puts them into words, and [`numbers_not_given`](https://github.com/pamyai/product-performance/blob/main/app.py#L624) lists any number in the summary that our code did not compute, so the reader knows what to check.
+
+**Testing the AI step.** [checks.py](checks.py) sends 11 ideas whose answers I wrote down first, through the product's own AI step: _TODO: X of 11 right._ (Run `uv run marimo edit checks.py` and click the button.)
+
+## The verification question
+
+The first version of the AI step read *I want a pizza* as an **Americano**. I knew it was wrong because a pizza is not a drink, and the café has nothing like it. The cause was my instructions: they told the model it had to pick one of the drinks. I let it answer `null` when nothing fits, and [`check_drink`](https://github.com/pamyai/product-performance/blob/main/app.py#L116) now accepts `null` and the page says nothing on the menu fits: [commit 6ef9145](https://github.com/pamyai/product-performance/commit/6ef9145).
+
+A second one: the first version of the cost section still counted whole milk in a latte with oat milk, which I caught in the ingredient table. I added the `option_swap` table and one `NOT IN` line in the recipe query: [commit 6f8dd29](https://github.com/pamyai/product-performance/commit/6f8dd29).
+
+## Going further
+
+- **A second AI step that explains the result**, with a check that flags any number the model wrote that our code did not compute.
+- **The closest option for ingredients the café does not sell** (jaggery: Caramel Syrup), with what it would add to the price and cost, so R&D can try an idea that is not on the menu yet. The cost section says plainly what it leaves out.
+- **A test set for the AI step**, 11 ideas with known answers, in [checks.py](checks.py).
+- **A script that refreshes the real data**: `uv run python db/get_prices.py` downloads the latest FRED prices again.

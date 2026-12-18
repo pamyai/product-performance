@@ -137,7 +137,7 @@ def _(json, menu_choices, mo, option_choices, os):
                     problems.append(f"the closest option is not in the database: {_item.get('closest')!r}")
         return problems
 
-    return ask_model_for_drink, check_drink, get_key
+    return MODEL, ask_model_for_drink, check_drink, get_key
 
 
 @app.cell
@@ -361,7 +361,9 @@ def _(ask, option_pick, product_pick):
     #   -> ingredient_price twice: once for the base month, once for the latest month FRED has.
     # The recipe rows come from the chosen drink (menu) and from the chosen options.
     # option_swap says which drink ingredient an option replaces, such as oat milk for whole milk.
-    ingredient_costs = ask(
+    def get_ingredient_costs(prod_id, option_ids):
+        """The tracked ingredients in a drink with these options, priced then and now."""
+        return ask(
         """
         WITH recipe AS (
             SELECT m.prod_name AS part, pi.ingredient_id, pi.amount
@@ -403,11 +405,12 @@ def _(ask, option_pick, product_pick):
                                 AND p1.price_month = l.latest_month
         ORDER BY r.part, i.ingredient_name
         """,
-        [product_pick.value, list(option_pick.value), list(option_pick.value), BASE_MONTH],
+        [prod_id, option_ids, option_ids, BASE_MONTH],
     )
 
-    # The menu price and the cost the database has for the drink and the chosen options.
-    menu_price_cost = ask(
+    def get_menu_price_cost(prod_id, option_ids):
+        """The menu price and the cost the database has for a drink with these options."""
+        return ask(
         """
         SELECT m.prod_price + COALESCE(SUM(op.option_price), 0) AS menu_price,
                m.prod_cost + COALESCE(SUM(op.option_cost), 0) AS recorded_cost
@@ -416,25 +419,36 @@ def _(ask, option_pick, product_pick):
         WHERE m.prod_id = ?
         GROUP BY m.prod_price, m.prod_cost
         """,
-        [list(option_pick.value), product_pick.value],
+        [option_ids, prod_id],
     )
-    return BASE_MONTH, ingredient_costs, menu_price_cost
+
+    def price_and_cost_today(prod_id, option_ids):
+        """Menu price, cost in the base month, and cost today for a drink with these options.
+        Today's cost = the recorded cost, moved by the change in the tracked ingredients."""
+        _menu = get_menu_price_cost(prod_id, option_ids)
+        _costs = get_ingredient_costs(prod_id, option_ids)
+        _cost_base = 0.0
+        _cost_latest = 0.0
+        for _row in _costs.iter_rows(named=True):
+            _cost_base = _cost_base + float(_row["cost_base"])
+            _cost_latest = _cost_latest + float(_row["cost_latest"])
+        _recorded = float(_menu["recorded_cost"][0])
+        return {
+            "price": float(_menu["menu_price"][0]),
+            "cost_then": _recorded,
+            "cost_today": _recorded + (_cost_latest - _cost_base),
+        }
+
+    ingredient_costs = get_ingredient_costs(product_pick.value, list(option_pick.value))
+    combo_money = price_and_cost_today(product_pick.value, list(option_pick.value))
+    return BASE_MONTH, combo_money, ingredient_costs, price_and_cost_today
 
 
 @app.cell
-def _(BASE_MONTH, ai_pick, ask, ingredient_costs, menu_price_cost, mo, option_choices, option_pick):
-    _price = float(menu_price_cost["menu_price"][0])
-    _recorded_cost = float(menu_price_cost["recorded_cost"][0])
-
-    # Add up how much the tracked ingredients cost then and now, one recipe row at a time.
-    _cost_base = 0.0
-    _cost_latest = 0.0
-    for _row in ingredient_costs.iter_rows(named=True):
-        _cost_base = _cost_base + float(_row["cost_base"])
-        _cost_latest = _cost_latest + float(_row["cost_latest"])
-
-    # Today's cost = the recorded cost, moved by the change in the tracked ingredients.
-    _cost_today = _recorded_cost + (_cost_latest - _cost_base)
+def _(BASE_MONTH, ai_pick, ask, combo_money, ingredient_costs, mo, option_choices, option_pick):
+    _price = combo_money["price"]
+    _recorded_cost = combo_money["cost_then"]
+    _cost_today = combo_money["cost_today"]
     _margin_then = _price - _recorded_cost
     _margin_today = _price - _cost_today
 
@@ -533,6 +547,131 @@ def _(BASE_MONTH, alt, ask, ingredient_costs):
     return
 
 
+@app.cell
+def _(mo):
+    summary_button = mo.ui.run_button(label="Write a summary")
+    mo.vstack([mo.md("### Summary for the R&D team"), summary_button])
+    return (summary_button,)
+
+
+@app.cell
+def _(ask, combo_money, exact_combo, option_choices, option_pick, option_summary, price_and_cost_today, product_pick, product_summary, ai_pick):
+    # Everything the summary may say, computed by our code. The model only puts it into words.
+    _drink = product_summary["drink"][0]
+    _cups = int(product_summary["cups_sold"][0])
+    _customers = int(product_summary["customers"][0])
+    _plain = price_and_cost_today(product_pick.value, [])
+    _plain_margin = _plain["price"] - _plain["cost_today"]
+    _combo_margin = combo_money["price"] - combo_money["cost_today"]
+
+    _chosen = []
+    for _name, _id in option_choices.items():
+        if _id in option_pick.value:
+            _chosen.append(_name)
+
+    _facts = [
+        f"Drink: {_drink}. Options chosen: {', '.join(_chosen) if _chosen else 'none'}.",
+        f"The plain {_drink} sold {_cups} cups to {_customers} customers in the last 12 months.",
+        f"Plain {_drink}: menu price ${_plain['price']:.2f}, margin per cup at today's ingredient prices ${_plain_margin:.2f}.",
+    ]
+
+    # The first and the last six months of sales, to show which way the drink is going.
+    _halves = ask(
+        """
+        SELECT CAST(SUM(ol.line_qty) FILTER (WHERE o.order_datetime <  s.mid) AS INTEGER) AS first_half,
+               CAST(SUM(ol.line_qty) FILTER (WHERE o.order_datetime >= s.mid) AS INTEGER) AS second_half
+        FROM order_line ol
+        JOIN orders o ON o.order_id = ol.order_id
+        CROSS JOIN (SELECT MIN(order_datetime) + INTERVAL 6 MONTH AS mid FROM orders) s
+        WHERE ol.prod_id = ?
+        """,
+        [product_pick.value],
+    ).row(0, named=True)
+    _facts.append(
+        f"Cups sold in the first 6 months: {_halves['first_half'] or 0}; in the last 6 months: {_halves['second_half'] or 0}."
+    )
+
+    if _chosen:
+        _facts.append(
+            f"With the options: menu price ${combo_money['price']:.2f}, margin per cup today ${_combo_margin:.2f}, "
+            f"which is ${abs(_combo_margin - _plain_margin):.2f} {'more' if _combo_margin >= _plain_margin else 'less'} "
+            f"per cup than the plain {_drink}."
+        )
+        _added = {}
+        if option_summary is not None:
+            for _row in option_summary.iter_rows(named=True):
+                _added[_row["option"]] = int(_row["times_added"])
+        for _name in _chosen:
+            _n = _added.get(_name, 0)
+            _facts.append(f"{_name} was added to {_n} of the {_cups} cups ({round(100 * _n / _cups) if _cups else 0}%).")
+        _exact = int(exact_combo["exact_combo_cups"][0])
+        _facts.append(
+            f"Customers ordered this exact combination {_exact} times ({round(100 * _exact / _cups) if _cups else 0}% of the cups)."
+        )
+
+    if ai_pick is not None:
+        for _item in ai_pick.get("not_on_menu", []):
+            _facts.append(f"Not on the menu, so no sales or cost data: {_item['asked']}.")
+
+    summary_facts = " ".join(_facts)
+    return (summary_facts,)
+
+
+@app.cell
+def _(MODEL, get_key, mo, summary_button, summary_facts):
+    import re
+
+    def numbers_not_given(text, facts):
+        """Every number in the summary that the facts do not contain. Not always wrong, but our code did not compute it."""
+        _numbers = [_n.rstrip(",.") for _n in re.findall(r"\d[\d,.]*", text)]
+        return [_n for _n in _numbers if _n not in facts]
+
+    def write_summary(facts):
+        """Ask the model to explain the facts in a few sentences."""
+        import anthropic
+
+        _client = anthropic.Anthropic(api_key=get_key(), base_url="https://openrouter.ai/api")
+        _reply = _client.messages.create(
+            model=MODEL,
+            max_tokens=300,
+            thinking={"type": "disabled"},
+            system=(
+                "You write for a café's product R&D team. In 3 or 4 sentences, say how this drink idea "
+                "is likely to do compared with the plain drink: its sales and which way they are going, "
+                "how often customers already add these options, and the margin per cup. "
+                "Use only the numbers given, and compute no new ones. "
+                "Say plainly when the evidence is thin, such as an option or a combination that was rarely ordered, "
+                "or an ingredient with no data."
+            ),
+            messages=[{"role": "user", "content": facts}],
+        )
+        _text = ""
+        for _block in _reply.content:
+            if _block.type == "text":
+                _text = _text + _block.text
+        return _text.strip()
+
+    if not summary_button.value:
+        _view = mo.md("_Click **Write a summary** for a few sentences on how this drink idea compares with the plain drink._")
+    elif get_key() == "":
+        _view = mo.callout(mo.md("The summary needs `OPENROUTER_API_KEY`."), kind="warn")
+    else:
+        try:
+            _summary = write_summary(summary_facts)
+            _extra = numbers_not_given(_summary, summary_facts)
+            _note = ""
+            if _extra:
+                _note = "\n\n_Check before you use it: these numbers are not in the facts our code computed: " + ", ".join(_extra) + "._"
+            _view = mo.vstack([
+                mo.callout(mo.md(_summary + _note), kind="info"),
+                mo.accordion({"The facts the model was given": mo.md(summary_facts)}),
+            ])
+        except Exception as _error:
+            _view = mo.callout(mo.md(f"The summary could not be written ({type(_error).__name__})."), kind="warn")
+    _view
+    return
+
+
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
@@ -540,7 +679,7 @@ def _(mo):
     the course database project). Ingredient prices are monthly market prices from FRED,
     Federal Reserve Bank of St. Louis: coffee (PCOFFOTMUSDM), whole milk (APU0000709112)
     and sugar (APU0000715211). Recipe amounts are the café's own estimates.
-    The AI step uses DeepSeek through OpenRouter._
+    The AI step and the summary use DeepSeek through OpenRouter._
     """)
     return
 
