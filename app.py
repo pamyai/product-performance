@@ -11,8 +11,9 @@ def _():
     import altair as alt
     import json
     import os
+    import polars as pl
 
-    return alt, duckdb, json, mo, os
+    return alt, duckdb, json, mo, os, pl
 
 
 @app.cell
@@ -32,10 +33,10 @@ def _(mo):
     mo.md(r"""
     # Babson Bean Café: Product Performance
 
-    For the café's product R&D team. Describe a drink idea in your own words, or pick a
-    drink and options yourself, and see how that drink, each option and the exact
-    combination have sold over the last 12 months, and what it costs at today's
-    ingredient prices, before you put a new item on the menu.
+    For the café's product R&D and marketing teams. Describe a drink idea in your own words,
+    or pick a drink and options yourself, and see how that drink, each option and the exact
+    combination have sold over the last 12 months and what a cup earns at today's ingredient
+    prices: before you put a new item on the menu, or choose which drink to feature in a promotion.
     """)
     return
 
@@ -304,14 +305,14 @@ def _(ask, option_pick, product_pick):
 
 
 @app.cell
-def _(exact_combo, mo, option_summary, product_summary):
+def _(exact_combo, mo, option_summary, pl, product_summary):
     _row = product_summary.row(0, named=True)
     _cards = mo.hstack(
         [
-            mo.stat(value=f"{_row['cups_sold']:,}", label="Cups sold"),
-            mo.stat(value=f"{_row['customers']:,}", label="Customers"),
-            mo.stat(value=f"${_row['revenue']:,.2f}", label="Revenue"),
-            mo.stat(value=f"${_row['margin']:,.2f}", label="Margin"),
+            mo.stat(value=f"{_row['cups_sold']:,}", label="Cups sold", caption="with any options, or none"),
+            mo.stat(value=f"{_row['customers']:,}", label="Customers", caption="who bought it at least once"),
+            mo.stat(value=f"${_row['revenue']:,.2f}", label="Revenue", caption="the drink only, without options"),
+            mo.stat(value=f"${_row['margin']:,.2f}", label="Margin", caption="the drink only, without options"),
             mo.stat(
                 value=f"{exact_combo['exact_combo_cups'][0]:,}",
                 label="Cups of this exact combination",
@@ -324,8 +325,22 @@ def _(exact_combo, mo, option_summary, product_summary):
     if option_summary is None:
         _options_view = mo.md("_Pick one or more options to see how they sold on this drink._")
     else:
-        _options_view = option_summary
-    mo.vstack([_cards, mo.md("### Options on this drink"), _options_view])
+        # Plain numbers and readable headings, and how often each option goes on this drink.
+        _options_view = option_summary.select(
+            pl.col("option").alias("Option"),
+            pl.col("times_added").cast(pl.Int64).alias("Times added"),
+            (100 * pl.col("times_added").cast(pl.Float64) / float(_row["cups_sold"]))
+            .round(1)
+            .alias("% of this drink's cups"),
+            pl.col("revenue").cast(pl.Float64).alias("Revenue ($)"),
+            pl.col("margin").cast(pl.Float64).alias("Margin ($)"),
+        )
+    mo.vstack([
+        mo.md(f"### {_row['drink']}: sales over the last 12 months"),
+        _cards,
+        mo.md("### Options on this drink"),
+        _options_view,
+    ])
     return
 
 
@@ -445,7 +460,7 @@ def _(ask, option_pick, product_pick):
 
 
 @app.cell
-def _(BASE_MONTH, ai_pick, ask, combo_money, ingredient_costs, mo, option_choices, option_pick):
+def _(BASE_MONTH, ai_pick, ask, combo_money, ingredient_costs, mo, option_choices, option_pick, pl):
     _price = combo_money["price"]
     _recorded_cost = combo_money["cost_then"]
     _cost_today = combo_money["cost_today"]
@@ -458,7 +473,17 @@ def _(BASE_MONTH, ai_pick, ask, combo_money, ingredient_costs, mo, option_choice
             "so its cost has not moved with market prices._"
         )
     else:
-        _ingredients_view = ingredient_costs
+        _ingredients_view = ingredient_costs.select(
+            pl.col("part").alias("From"),
+            pl.col("ingredient").alias("Ingredient"),
+            pl.col("amount").cast(pl.Float64).alias("Amount per cup"),
+            pl.col("unit").alias("Unit"),
+            pl.col("price_base").cast(pl.Float64).alias(f"Price {BASE_MONTH[:7]} ($)"),
+            pl.col("price_latest").cast(pl.Float64).alias("Latest price ($)"),
+            pl.col("latest_month").alias("Latest month"),
+            pl.col("cost_base").cast(pl.Float64).alias(f"Cost per cup {BASE_MONTH[:7]} ($)"),
+            pl.col("cost_latest").cast(pl.Float64).alias("Cost per cup now ($)"),
+        )
 
     # What the idea asked for that the café does not sell has no cost data, so it is not in
     # the numbers above. Say so, and show what its closest option would add as a stand-in.
@@ -550,7 +575,7 @@ def _(BASE_MONTH, alt, ask, ingredient_costs):
 @app.cell
 def _(mo):
     summary_button = mo.ui.run_button(label="Write a summary")
-    mo.vstack([mo.md("### Summary for the R&D team"), summary_button])
+    mo.vstack([mo.md("### Summary for R&D and marketing"), summary_button])
     return (summary_button,)
 
 
@@ -636,9 +661,10 @@ def _(MODEL, get_key, mo, summary_button, summary_facts):
             max_tokens=300,
             thinking={"type": "disabled"},
             system=(
-                "You write for a café's product R&D team. In 3 or 4 sentences, say how this drink idea "
-                "is likely to do compared with the plain drink: its sales and which way they are going, "
-                "how often customers already add these options, and the margin per cup. "
+                "You write for a café's product R&D and marketing teams. In 3 or 4 sentences, say how this "
+                "drink idea is likely to do compared with the plain drink: its sales and which way they are "
+                "going, how often customers already add these options, and the margin per cup, and whether "
+                "these numbers make it a good candidate to feature in a promotion. "
                 "Use only the numbers given, and compute no new ones. "
                 "Say plainly when the evidence is thin, such as an option or a combination that was rarely ordered, "
                 "or an ingredient with no data."

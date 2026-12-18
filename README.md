@@ -5,7 +5,7 @@
 Who will use it, by role, and the person outside this course who will try it.
 
 Who will use it: Product R&D team of the cafe
-person who will try it: friends who has cofee business (potential sample: Musa Chewae, running a local cafe in Pattani, Thailand)
+person who will try it: friends who has cofee business (potential sample: Musa Chewae, running a local cafe in Pattani, Thailand), classmates from the course
 
 What they choose or type, and what they see.
 input: a product combination eg. cafe lattee with whipped cream and maple syrup
