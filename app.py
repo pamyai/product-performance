@@ -170,7 +170,15 @@ def _(ask_model_for_drink, check_drink, get_key, idea_box, mo, read_button):
                 _problems = check_drink(_values)
             except Exception as _error:
                 if type(_error).__name__ == "AuthenticationError":
-                    _problems = ["OpenRouter did not accept the API key (check OPENROUTER_API_KEY)"]
+                    # Say what the key looks like, without showing it, so the one on Render
+                    # can be compared with the one in .env. A class key is about 73 characters
+                    # and starts with sk-or-.
+                    _key = get_key()
+                    _problems = [
+                        "OpenRouter did not accept the API key (check OPENROUTER_API_KEY). "
+                        f"The key here is {len(_key)} characters long and "
+                        + ("starts with sk-or-" if _key.startswith("sk-or-") else "does not start with sk-or-")
+                    ]
                 else:
                     _problems = [f"the model could not be reached ({type(_error).__name__})"]
 
@@ -414,7 +422,7 @@ def _(ask, option_pick, product_pick):
 
 
 @app.cell
-def _(BASE_MONTH, ingredient_costs, menu_price_cost, mo):
+def _(BASE_MONTH, ai_pick, ask, ingredient_costs, menu_price_cost, mo, option_choices, option_pick):
     _price = float(menu_price_cost["menu_price"][0])
     _recorded_cost = float(menu_price_cost["recorded_cost"][0])
 
@@ -438,6 +446,40 @@ def _(BASE_MONTH, ingredient_costs, menu_price_cost, mo):
     else:
         _ingredients_view = ingredient_costs
 
+    # What the idea asked for that the café does not sell has no cost data, so it is not in
+    # the numbers above. Say so, and show what its closest option would add as a stand-in.
+    _chosen_names = []
+    for _name, _id in option_choices.items():
+        if _id in option_pick.value:
+            _chosen_names.append(_name)
+    _not_counted = []
+    if ai_pick is not None:
+        for _item in ai_pick.get("not_on_menu", []):
+            _closest = _item.get("closest")
+            if _closest is None:
+                _not_counted.append(f"- **{_item['asked']}**: no cost data, and nothing similar on the menu.")
+            elif _closest in _chosen_names:
+                _not_counted.append(
+                    f"- **{_item['asked']}**: no cost data. Its closest option, **{_closest}**, "
+                    "is in the numbers above as a stand-in."
+                )
+            else:
+                _stand_in = ask(
+                    "SELECT option_price, option_cost FROM options WHERE option_name = ?", [_closest]
+                ).row(0, named=True)
+                _not_counted.append(
+                    f"- **{_item['asked']}**: no cost data. Its closest option, **{_closest}**, would add "
+                    f"${float(_stand_in['option_price']):.2f} to the price and "
+                    f"${float(_stand_in['option_cost']):.2f} to the cost. "
+                    "Add it in Options above to include it as a stand-in."
+                )
+    if _not_counted:
+        _not_counted_view = mo.callout(
+            mo.md("**Not included in the cost above:**\n\n" + "\n".join(_not_counted)), kind="warn"
+        )
+    else:
+        _not_counted_view = mo.md("")
+
     mo.vstack(
         [
             mo.md(f"### Cost at today's market prices (vs {BASE_MONTH[:7]})"),
@@ -456,6 +498,7 @@ def _(BASE_MONTH, ingredient_costs, menu_price_cost, mo):
                 gap=2,
             ),
             _ingredients_view,
+            _not_counted_view,
         ]
     )
     return
