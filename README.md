@@ -47,7 +47,12 @@ To run it on your own computer, from the root folder: `uv sync`, `uv run python 
 
 ## The person who tried it
 
-_TODO: who they are, what they did with it, and what they asked. Fill in after they try it._
+**David Zdonik**, a Babson MBA student (not in this course) with a background in marketing analytics for consumer goods and a frequent café visitor. He opened the Render link, tried all the example inputs, then typed *iced matcha latte* and a few drinks of his own; the AI step picked the right drink and options each time.
+
+What he asked, and what I changed after:
+
+- *Cups sold* sounded like the cups of the exact combination he picked. I added a heading, *Latte: sales over the last 12 months*, and a line under each number: cups sold *with any options, or none*; revenue and margin *the drink only, without options*.
+- The options table showed database names (`times_added`, `decimal[38,0]`). I gave it plain headings and numbers, did the same for the ingredient table, and added *% of this drink's cups*, the number marketing looks at first. His marketing view is also why I added the marketing team as a user.
 
 Classmates also tried it in the demo on Tuesday. Their suggestions, and what I changed, are in [feedback.md](feedback.md): the drink list now has drinks only, the "exact combination" number has a clearer label, and an ingredient the café does not sell now gets its closest option as a stand-in.
 
